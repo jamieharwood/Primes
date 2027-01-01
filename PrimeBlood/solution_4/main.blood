@@ -1,0 +1,75 @@
+namespace primeblood
+
+pub fn format_result(label: str, passes: u64, duration_s: f64, threads: u64, tags: str) -> str {
+    let line = label.clone()
+    line.push(";")
+    std.text.push_u64(mut line, passes)
+    line.push(";")
+    std.text.push_f64(mut line, duration_s, 6u8)
+    line.push(";")
+    std.text.push_u64(mut line, threads)
+    line.push(";")
+    line.push(tags)
+    line.push("\n")
+    line
+}
+
+pub fn run_race() -> u8 needs { std.sys.Stdio } {
+    if !validate_known_limits() {
+        return 1u8
+    }
+
+    let sieve_size: u64 = 1000000u64
+    let limit_ns: u64 = 5000000000u64
+    let start = std.perf.now_ns()
+    let passes: u64 = 0u64
+    let last = PrimeSieve.new(sieve_size)
+    while true {
+        last = PrimeSieve.new(sieve_size)
+        last.run()
+        passes += 1u64
+        if std.perf.now_ns() - start >= limit_ns {
+            break
+        }
+    }
+    let elapsed_ns = std.perf.now_ns() - start
+    let duration_s = elapsed_ns.to_f64() / 1000000000.0
+    let count = last.count_primes()
+    let valid = count == 78498u64
+    std.sys.Stdio.eprintln("Passes: $passes, Time: $duration_s, Limit: $sieve_size, Count: $count, Valid: $valid")
+    if !valid {
+        return 1u8
+    }
+    let line = format_result("jamieharwood_byte_simd", passes, duration_s, 1u64, "algorithm=base,faithful=yes,bits=8")
+    let bytes: [u8] = line
+    std.sys.Stdio.write_out(bytes) ?? ()
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    run_race()
+}
+
+test "sieve size 10" {
+    let sieve = PrimeSieve.new(10u64)
+    sieve.run()
+    assert sieve.count_primes() == 4u64
+}
+
+test "sieve size 100" {
+    let sieve = PrimeSieve.new(100u64)
+    sieve.run()
+    assert sieve.count_primes() == 25u64
+}
+
+test "sieve size 1000" {
+    let sieve = PrimeSieve.new(1000u64)
+    sieve.run()
+    assert sieve.count_primes() == 168u64
+}
+
+test "sieve size 1_000_000" {
+    let sieve = PrimeSieve.new(1000000u64)
+    sieve.run()
+    assert sieve.count_primes() == 78498u64
+}
