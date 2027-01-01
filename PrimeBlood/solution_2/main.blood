@@ -1,0 +1,105 @@
+namespace primeblood
+
+const SIEVE_SIZE: u64 = 1000000
+const PRIME_COUNT: u64 = 78498
+const LIMIT_NS: u64 = 5000000000
+const TAGS: str = "algorithm=other,faithful=yes,bits=1"
+
+pub fn format_result(label: str, passes: u64, duration_s: f64, threads: u64, tags: str) -> str {
+    let line = label.clone()
+    line.push(";")
+    std.text.push_u64(mut line, passes)
+    line.push(";")
+    std.text.push_f64(mut line, duration_s, 6)
+    line.push(";")
+    std.text.push_u64(mut line, threads)
+    line.push(";")
+    line.push(tags)
+    line.push("\n")
+    line
+}
+
+pub fn race(start: u64) -> u64 {
+    let passes: u64 = 0
+    while true {
+        let sieve = PrimeSieve.new(SIEVE_SIZE)
+        sieve.run()
+        passes += 1
+        if std.perf.now_ns() - start >= LIMIT_NS { break }
+    }
+    passes
+}
+
+pub fn report(label: str, passes: u64, elapsed_ns: u64, threads: u64) -> bool needs { std.sys.Stdio } {
+    let sieve = PrimeSieve.new(SIEVE_SIZE)
+    sieve.run()
+    let count = sieve.count_primes()
+    let duration_s = elapsed_ns.to_f64() / 1000000000.0
+    std.sys.Stdio.eprintln("Passes: $passes, Time: $duration_s, Threads: $threads, Count: $count, Valid: ${count == PRIME_COUNT}")
+    if count != PRIME_COUNT { return false }
+    let line = format_result(label, passes, duration_s, threads, TAGS)
+    let bytes: [u8] = line
+    std.sys.Stdio.write_out(bytes) ?? ()
+    true
+}
+
+pub fn race_single() -> bool needs { std.sys.Stdio } {
+    let start = std.perf.now_ns()
+    let passes = race(start)
+    report("jamieharwood_w30_batch", passes, std.perf.now_ns() - start, 1)
+}
+
+pub fn race_parallel() -> bool needs { std.sys.Stdio, std.tasks.Tasks } {
+    let threads = std.tasks.Tasks.width()
+    let start = std.perf.now_ns()
+    let results = std.tasks.run_workers(threads, { _ => race(start) })
+    let elapsed_ns = std.perf.now_ns() - start
+    let passes: u64 = 0
+    for p in results { passes += p }
+    report("jamieharwood_w30_batch_par", passes, elapsed_ns, threads)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    if !validate_known_limits() { return 1 }
+    if !race_single() { return 1 }
+    provide { std.tasks.PoolTasks } {
+        if race_parallel() { 0 } else { 1 }
+    }
+}
+
+/// Trial division, as an independent reference.
+priv fn is_prime_slow(n: u64) -> bool {
+    if n < 2 { return false }
+    let d: u64 = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    true
+}
+
+test "known prime counts" {
+    assert validate_known_limits()
+}
+
+test "every flag matches trial division for many sizes" {
+    for size in [1u64, 2u64, 7u64, 30u64, 31u64, 97u64, 101u64, 961u64, 10201u64, 10403u64, 32399u64, 32761u64, 40000u64] {
+        let sieve = PrimeSieve.new(size)
+        sieve.run()
+        for n in 0..size + 1 { assert sieve.is_prime(n) == is_prime_slow(n) }
+    }
+}
+
+test "count follows every small size" {
+    let expected: u64 = 0
+    for size in 0..2000 {
+        if is_prime_slow(size) { expected += 1 }
+        let sieve = PrimeSieve.new(size)
+        sieve.run()
+        assert sieve.count_primes() == expected
+    }
+}
+
+test "result line" {
+    assert format_result("label", 12, 5.5, 4, "bits=1") == "label;12;5.500000;4;bits=1\n"
+}
