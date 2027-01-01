@@ -1,0 +1,6 @@
+Package {
+    name: "primeblood"
+    version: "0.1.0"
+    entry: "primeblood.main"
+    toolchain: "0.0.30"
+}
