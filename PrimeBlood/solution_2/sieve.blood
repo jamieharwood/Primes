@@ -1,0 +1,131 @@
+namespace primeblood
+
+/// Faithful odds-only 1-bit sieve of Eratosthenes.
+/// Bit `i` of the packed words stores candidate `2*i + 1`. A set bit means composite.
+pub struct PrimeSieve {
+    pub sieve_size: u64,
+    pub words: Vec<u64>,
+}
+
+pub fn PrimeSieve.new(sieve_size: u64) -> PrimeSieve {
+    let bits = sieve_size / 2u64
+    let nwords = (bits + 63u64) / 64u64
+    PrimeSieve {
+        sieve_size,
+        words: Vec.filled<u64>(nwords, 0u64),
+    }
+}
+
+@inline(always)
+pub fn PrimeSieve.get(s: PrimeSieve, slot: u64) -> bool {
+    (s.words[slot / 64u64] & (1u64 << (slot % 64u64))) != 0u64
+}
+
+@inline(always)
+pub fn PrimeSieve.set(mut s: PrimeSieve, slot: u64) {
+    let i = slot / 64u64
+    s.words[i] = s.words[i] | (1u64 << (slot % 64u64))
+}
+
+@overflow(wrap)
+pub fn PrimeSieve.run(mut s: PrimeSieve) {
+    let q = s.sieve_size.isqrt()
+    let half = s.sieve_size / 2u64
+    let nwords = s.words.len()
+    let factor: u64 = 3u64
+    while factor <= q {
+        let slot: u64 = factor / 2u64
+        let found: u64 = half
+        let w: u64 = slot / 64u64
+        let start_bit: u64 = slot % 64u64
+        if w < nwords {
+            let masked = s.words[w] | ((1u64 << start_bit) - 1u64)
+            if masked != std.u64.MAX {
+                found = w * 64u64 + (~masked).trailing_zeros()
+            } else {
+                w += 1u64
+                while w < nwords {
+                    let word = s.words[w]
+                    if word != std.u64.MAX {
+                        found = w * 64u64 + (~word).trailing_zeros()
+                        break
+                    }
+                    w += 1u64
+                }
+            }
+        }
+        if found >= half {
+            break
+        }
+        factor = found * 2u64 + 1u64
+        if factor > q {
+            break
+        }
+        let mark: u64 = (factor * factor) / 2u64
+        while mark < half {
+            s.set(mark)
+            mark += factor
+        }
+        factor += 2u64
+    }
+}
+
+pub fn PrimeSieve.count_primes(s: PrimeSieve) -> u64 {
+    let half = s.sieve_size / 2u64
+    let nwords = s.words.len()
+    let w: u64 = 0u64
+    let counted: u64 = 0u64
+    while w < nwords {
+        let word = s.words[w]
+        let base = w * 64u64
+        let remain = if half > base { half - base } else { 0u64 }
+        if remain >= 64u64 {
+            counted += 64u64 - word.popcount()
+        } else {
+            let bit: u64 = 0u64
+            while bit < remain {
+                if (word & (1u64 << bit)) == 0u64 {
+                    counted += 1u64
+                }
+                bit += 1u64
+            }
+        }
+        w += 1u64
+    }
+    let without_one = if half > 0u64 && (s.words[0] & 1u64) == 0u64 {
+        counted - 1u64
+    } else {
+        counted
+    }
+    if s.sieve_size >= 2u64 { without_one + 1u64 } else { without_one }
+}
+
+pub fn expected_count(limit: u64) -> Option<u64> {
+    match limit {
+        10u64 => .Some(4u64),
+        100u64 => .Some(25u64),
+        1000u64 => .Some(168u64),
+        10000u64 => .Some(1229u64),
+        100000u64 => .Some(9592u64),
+        1000000u64 => .Some(78498u64),
+        10000000u64 => .Some(664579u64),
+        100000000u64 => .Some(5761455u64),
+        _ => .None,
+    }
+}
+
+pub fn validate_known_limits() -> bool needs { std.sys.Stdio } {
+    let limits: [u64; 6] = [10u64, 100u64, 1000u64, 10000u64, 100000u64, 1000000u64]
+    let ok = true
+    for limit in limits {
+        let sieve = PrimeSieve.new(limit)
+        sieve.run()
+        let count = sieve.count_primes()
+        let expected = expected_count(limit) ?? 0u64
+        if count != expected {
+            std.sys.Stdio.eprintln("invalid count for $limit: got $count expected $expected")
+            ok = false
+        }
+    }
+    ok
+}
