@@ -1,0 +1,92 @@
+namespace primeblood
+
+pub fn format_result(label: str, passes: u64, duration_s: f64, threads: u64, tags: str) -> str {
+    let line = label.clone()
+    line.push(";")
+    std.text.push_u64(mut line, passes)
+    line.push(";")
+    std.text.push_f64(mut line, duration_s, 6u8)
+    line.push(";")
+    std.text.push_u64(mut line, threads)
+    line.push(";")
+    line.push(tags)
+    line.push("\n")
+    line
+}
+
+pub fn worker_loop(limit_ns: u64) -> u64 {
+    let sieve_size: u64 = 1000000u64
+    let start = std.perf.now_ns()
+    let passes: u64 = 0u64
+    while true {
+        let sieve = PrimeSieve.new(sieve_size)
+        sieve.run()
+        passes += 1u64
+        if std.perf.now_ns() - start >= limit_ns {
+            break
+        }
+    }
+    passes
+}
+
+pub fn run_race() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    if !validate_known_limits() {
+        return 1u8
+    }
+    run_parallel()
+}
+
+pub fn run_parallel() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    let threads = std.tasks.Tasks.width()
+    let limit_ns: u64 = 5000000000u64
+    let start = std.perf.now_ns()
+    let results = std.tasks.run_workers(threads, { _ => worker_loop(limit_ns) })
+    let elapsed_ns = std.perf.now_ns() - start
+    let duration_s = elapsed_ns.to_f64() / 1000000000.0
+    let passes: u64 = 0u64
+    for p in results {
+        passes += p
+    }
+    let sieve = PrimeSieve.new(1000000u64)
+    sieve.run()
+    let count = sieve.count_primes()
+    let valid = count == 78498u64
+    std.sys.Stdio.eprintln("Passes: $passes, Time: $duration_s, Threads: $threads, Count: $count, Valid: $valid")
+    if !valid {
+        return 1u8
+    }
+    let line = format_result("jamieharwood_hybrid_par", passes, duration_s, threads, "algorithm=base,faithful=yes,bits=1")
+    let bytes: [u8] = line
+    std.sys.Stdio.write_out(bytes) ?? ()
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        run_race()
+    }
+}
+
+test "sieve size 10" {
+    let sieve = PrimeSieve.new(10u64)
+    sieve.run()
+    assert sieve.count_primes() == 4u64
+}
+
+test "sieve size 100" {
+    let sieve = PrimeSieve.new(100u64)
+    sieve.run()
+    assert sieve.count_primes() == 25u64
+}
+
+test "sieve size 1000" {
+    let sieve = PrimeSieve.new(1000u64)
+    sieve.run()
+    assert sieve.count_primes() == 168u64
+}
+
+test "sieve size 1_000_000" {
+    let sieve = PrimeSieve.new(1000000u64)
+    sieve.run()
+    assert sieve.count_primes() == 78498u64
+}

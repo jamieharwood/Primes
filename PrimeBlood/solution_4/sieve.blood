@@ -1,0 +1,111 @@
+namespace primeblood
+
+/// Faithful odds-only sieve of Eratosthenes.
+/// Slot `i` stores the candidate `2*i + 1`. A zero byte means the candidate is still prime.
+pub struct PrimeSieve {
+    pub sieve_size: u64,
+    pub flags: Vec<u8>,
+}
+
+pub fn PrimeSieve.new(sieve_size: u64) -> PrimeSieve {
+    PrimeSieve {
+        sieve_size,
+        flags: Vec.filled<u8>(sieve_size / 2u64, 0u8),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn next_prime_slot(flags: [u8], start: u64, half: u64) -> u64 {
+    let slot = start
+    let zero = std.simd.u8x32.splat(0u8)
+    while slot + 32u64 <= half {
+        let block = std.simd.u8x32.load_slice(flags, slot)
+        let mask = std.simd.boolx32.bitmask(block == zero)
+        if mask != 0u32 {
+            return slot + mask.trailing_zeros().to_u64()
+        }
+        slot += 32u64
+    }
+    while slot < half {
+        if flags[slot] == 0u8 {
+            return slot
+        }
+        slot += 1u64
+    }
+    half
+}
+
+@overflow(wrap)
+pub fn PrimeSieve.run(mut s: PrimeSieve) {
+    let q = s.sieve_size.isqrt()
+    let half = s.flags.len()
+    let factor: u64 = 3u64
+    while factor <= q {
+        let found = next_prime_slot(s.flags.view_of(), factor / 2u64, half)
+        if found >= half {
+            break
+        }
+        factor = found * 2u64 + 1u64
+        if factor > q {
+            break
+        }
+        let flags = s.flags.view_of_mut()
+        let mark = (factor * factor) / 2u64
+        while mark < half {
+            flags[mark] = 1u8
+            mark += factor
+        }
+        factor += 2u64
+    }
+}
+
+pub fn PrimeSieve.count_primes(s: PrimeSieve) -> u64 {
+    let view = s.flags.view_of()
+    let n = view.len()
+    let i: u64 = 1u64
+    let count: u64 = 0u64
+    let zero = std.simd.u8x32.splat(0u8)
+    while i + 32u64 <= n {
+        let block = std.simd.u8x32.load_slice(view, i)
+        count += std.simd.boolx32.bitmask(block == zero).popcount().to_u64()
+        i += 32u64
+    }
+    while i < n {
+        if view[i] == 0u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    if s.sieve_size >= 2u64 { count + 1u64 } else { count }
+}
+
+pub fn expected_count(limit: u64) -> Option<u64> {
+    match limit {
+        10u64 => .Some(4u64),
+        100u64 => .Some(25u64),
+        1000u64 => .Some(168u64),
+        10000u64 => .Some(1229u64),
+        100000u64 => .Some(9592u64),
+        1000000u64 => .Some(78498u64),
+        10000000u64 => .Some(664579u64),
+        100000000u64 => .Some(5761455u64),
+        _ => .None,
+    }
+}
+
+pub fn validate_known_limits() -> bool needs { std.sys.Stdio } {
+    let limits: [u64; 6] = [10u64, 100u64, 1000u64, 10000u64, 100000u64, 1000000u64]
+    let ok = true
+    for limit in limits {
+        let sieve = PrimeSieve.new(limit)
+        sieve.run()
+        let count = sieve.count_primes()
+        let expected = expected_count(limit) ?? 0u64
+        if count != expected {
+            std.sys.Stdio.eprintln("invalid count for $limit: got $count expected $expected")
+            ok = false
+        }
+    }
+    ok
+}

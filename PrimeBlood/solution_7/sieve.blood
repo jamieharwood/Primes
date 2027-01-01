@@ -1,0 +1,134 @@
+namespace primeblood
+
+/// Faithful odds-only 1-bit wheel sieve.
+/// Bit `i` stores candidate `2*i + 1`. Factors are sought on the 8-of-30 wheel
+/// (residues coprime to 2, 3 and 5). Multiples are still cleared one bit at a time
+/// from `factor * factor`, stepping by `2 * factor` in the number line.
+pub struct PrimeSieve {
+    pub sieve_size: u64,
+    pub words: Vec<u64>,
+}
+
+pub fn PrimeSieve.new(sieve_size: u64) -> PrimeSieve {
+    let bits = sieve_size / 2u64
+    let nwords = (bits + 63u64) / 64u64
+    PrimeSieve {
+        sieve_size,
+        words: Vec.filled<u64>(nwords, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn bit_set(words: [u64], n: u64) -> bool {
+    let slot = n / 2u64
+    (words[slot / 64u64] & (1u64 << (slot % 64u64))) != 0u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn set_bit(mut words: [u64], n: u64) {
+    let slot = n / 2u64
+    let w = slot / 64u64
+    words[w] = words[w] | (1u64 << (slot % 64u64))
+}
+
+@overflow(wrap)
+pub fn PrimeSieve.run(mut s: PrimeSieve) {
+    let q = s.sieve_size.isqrt()
+    let limit = s.sieve_size
+    let words = s.words.view_of_mut()
+    // Wheel residues and steps for primes 2, 3 and 5. These tables describe the
+    // wheel itself; they are not a list of primes found in the sieve.
+    let steps: [u64; 8] = [6u64, 4u64, 2u64, 4u64, 2u64, 4u64, 6u64, 2u64]
+    let p: u64 = 7u64
+    let step_i: u64 = 1u64
+    // Multiples of 3 and 5 are composite. Mark the odd ones so later searches skip them.
+    let m: u64 = 9u64
+    while m <= limit {
+        set_bit(mut words, m)
+        m += 6u64
+    }
+    m = 25u64
+    while m <= limit {
+        set_bit(mut words, m)
+        m += 10u64
+    }
+    while p <= q {
+        if !bit_set(words, p) {
+            let mark = p * p
+            while mark <= limit {
+                if (mark % 2u64) == 1u64 {
+                    set_bit(mut words, mark)
+                }
+                mark += 2u64 * p
+            }
+        }
+        p += steps[step_i]
+        step_i = (step_i + 1u64) % 8u64
+    }
+}
+
+pub fn PrimeSieve.count_primes(s: PrimeSieve) -> u64 {
+    if s.sieve_size < 2u64 {
+        return 0u64
+    }
+    let half = s.sieve_size / 2u64
+    let view = s.words.view_of()
+    let nwords = view.len()
+    let w: u64 = 0u64
+    let counted: u64 = 0u64
+    while w < nwords {
+        let word = view[w]
+        let base = w * 64u64
+        let remain = if half > base { half - base } else { 0u64 }
+        if remain >= 64u64 {
+            counted += 64u64 - word.popcount()
+        } else {
+            let bit: u64 = 0u64
+            while bit < remain {
+                if (word & (1u64 << bit)) == 0u64 {
+                    counted += 1u64
+                }
+                bit += 1u64
+            }
+        }
+        w += 1u64
+    }
+    let without_one = if half > 0u64 && (s.words[0] & 1u64) == 0u64 {
+        counted - 1u64
+    } else {
+        counted
+    }
+    without_one + 1u64
+}
+
+pub fn expected_count(limit: u64) -> Option<u64> {
+    match limit {
+        10u64 => .Some(4u64),
+        100u64 => .Some(25u64),
+        1000u64 => .Some(168u64),
+        10000u64 => .Some(1229u64),
+        100000u64 => .Some(9592u64),
+        1000000u64 => .Some(78498u64),
+        10000000u64 => .Some(664579u64),
+        100000000u64 => .Some(5761455u64),
+        _ => .None,
+    }
+}
+
+pub fn validate_known_limits() -> bool needs { std.sys.Stdio } {
+    let limits: [u64; 6] = [10u64, 100u64, 1000u64, 10000u64, 100000u64, 1000000u64]
+    let ok = true
+    for limit in limits {
+        let sieve = PrimeSieve.new(limit)
+        sieve.run()
+        let count = sieve.count_primes()
+        let expected = expected_count(limit) ?? 0u64
+        if count != expected {
+            std.sys.Stdio.eprintln("invalid count for $limit: got $count expected $expected")
+            ok = false
+        }
+    }
+    ok
+}
