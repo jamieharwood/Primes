@@ -1,0 +1,313 @@
+namespace primeblood
+
+/// Odd numbers only, one bit each: bit `i % 8` of byte `i / 8` stands for `2 * i + 1`, and a set
+/// bit means "not prime". A step of `2 * factor` from one multiple to the next is a step of
+/// `factor` bits.
+pub struct PrimeSieve {
+    pub sieve_size: u64,
+    pub bits: Vec<u8>,
+}
+
+/// The order in which one factor visits the sieve. It always starts at its square, clears each of
+/// its multiples on its own, and is done before the next factor is looked up.
+@derive(Copy)
+pub enum Order {
+    /// From its square to the end.
+    Ascending,
+    /// Ascending inside blocks of `BLOCK` bytes. Every other factor takes the blocks last to
+    /// first, so that it starts with the ones its predecessor left in the L1 cache.
+    Turning,
+}
+
+const BLOCK: u64 = 8192
+
+/// One bit per odd number, rounded up to whole 64-byte cache lines.
+pub fn PrimeSieve.new(sieve_size: u64) -> PrimeSieve {
+    PrimeSieve { sieve_size, bits: Vec.filled<u8>((sieve_size / 2 + 512) / 512 * 64, 0) }
+}
+
+/// Marks one multiple.
+@overflow(wrap)
+@inline(always)
+fn mark(mut bits: [u8], i: u64) {
+    let at = i / 64 * 8
+    std.bytes.store_u64_le_slice(mut bits, at, std.bytes.load_u64_le(bits, at) | (1u64 << (i % 64)))
+}
+
+@overflow(wrap)
+@inline(always)
+fn mark8(mut bits: [u8], i: u64, p: u64) {
+    mark(mut bits, i)
+    mark(mut bits, i + p)
+    mark(mut bits, i + p * 2)
+    mark(mut bits, i + p * 3)
+    mark(mut bits, i + p * 4)
+    mark(mut bits, i + p * 5)
+    mark(mut bits, i + p * 6)
+    mark(mut bits, i + p * 7)
+}
+
+/// Marks 64 multiples, one by one. They span `p` words, after which the bit positions repeat.
+///
+/// `p` is a constant at every call, and so is every word and bit here. The optimizer joins the
+/// marks that fall into the same word or vector, as it does for the Rust "extreme" solution.
+@overflow(wrap)
+@inline(always)
+fn mark64(mut bits: [u8], i: u64, p: u64) {
+    mark8(mut bits, i, p)
+    mark8(mut bits, i + p * 8, p)
+    mark8(mut bits, i + p * 16, p)
+    mark8(mut bits, i + p * 24, p)
+    mark8(mut bits, i + p * 32, p)
+    mark8(mut bits, i + p * 40, p)
+    mark8(mut bits, i + p * 48, p)
+    mark8(mut bits, i + p * 56, p)
+}
+
+@overflow(wrap)
+@inline(always)
+fn mark_up_to(mut bits: [u8], from: u64, to: u64, p: u64) {
+    let i = from
+    while i < to {
+        bits[i / 8] |= 1u8 << (i % 8).to_u8()
+        i += p
+    }
+}
+
+/// Clears the multiples of `p` in the bytes `lo..hi`, which must both be multiples of
+/// `8 * p * repeat`.
+@overflow(wrap)
+@inline(always)
+fn clear_words(mut bits: [u8], lo: u64, hi: u64, p: u64, repeat: u64) {
+    let size = p * 8 * repeat
+    let at = lo
+    while at < hi {
+        mark64(mut bits[at..at + size], p / 2, p)
+        if repeat == 4 {
+            mark64(mut bits[at..at + size], p / 2 + p * 64, p)
+            mark64(mut bits[at..at + size], p / 2 + p * 128, p)
+            mark64(mut bits[at..at + size], p / 2 + p * 192, p)
+        }
+        at += size
+    }
+}
+
+/// Clears a factor for which this function is specialised: `p` is a constant at every call.
+/// `repeat` is 1, or 4 to make the repeating pattern of a very small factor fill whole vectors.
+@overflow(wrap)
+@inline(always)
+fn clear_fixed(mut bits: [u8], p: u64, repeat: u64, up: bool) {
+    let unit = p * 8
+    let size = unit * repeat
+    let first = p * p / 2
+    let first_unit = first / (unit * 8) + 1
+    let from = (first_unit + repeat - 1) / repeat
+    let to = bits.len() / size
+    if to <= from {
+        mark_up_to(mut bits, first, bits.len() * 8, p)
+        return
+    }
+    mark_up_to(mut bits, first, first_unit * unit * 8, p)
+    if repeat > 1 { clear_words(mut bits, first_unit * unit, from * size, p, 1) }
+    if up {
+        clear_words(mut bits, from * size, to * size, p, repeat)
+    } else {
+        let step = BLOCK / size
+        let hi = to
+        while hi > from {
+            let lo = if hi > from + step { hi - step } else { from }
+            clear_words(mut bits, lo * size, hi * size, p, repeat)
+            hi = lo
+        }
+    }
+    let units = bits.len() / unit
+    if repeat > 1 { clear_words(mut bits, to * size, units * unit, p, 1) }
+    mark_up_to(mut bits, units * unit * 8 + p / 2, bits.len() * 8, p)
+}
+
+@inline(always)
+fn mark_byte(mut bits: [u8], at: u64, bit: u8) { bits[at] |= bit }
+
+/// Clears the multiples of `p = 16 * q + r` in the bytes `lo..hi`, both multiples of `p`. Eight
+/// multiples span `p` bytes, after which their bits repeat. `r` is a constant at every call, and
+/// so is each of the eight bits.
+///
+/// Each of the eight streams gets its own slice of `n` bytes. That makes `at < n` the bounds check
+/// of all eight, so the loop has no other check.
+@overflow(wrap)
+@inline(always)
+fn clear_bytes(mut bits: [u8], lo: u64, hi: u64, q: u64, r: u64) {
+    let p = q * 16 + r
+    let n = hi - lo
+    let o0 = lo + q * 1 + (r * 0 + r / 2) / 8
+    let o1 = lo + q * 3 + (r * 1 + r / 2) / 8
+    let o2 = lo + q * 5 + (r * 2 + r / 2) / 8
+    let o3 = lo + q * 7 + (r * 3 + r / 2) / 8
+    let o4 = lo + q * 9 + (r * 4 + r / 2) / 8
+    let o5 = lo + q * 11 + (r * 5 + r / 2) / 8
+    let o6 = lo + q * 13 + (r * 6 + r / 2) / 8
+    let o7 = lo + q * 15 + (r * 7 + r / 2) / 8
+    let at: u64 = 0
+    while at < n {
+        mark_byte(mut bits[o0..o0 + n], at, 1u8 << ((r * 0 + r / 2) % 8).to_u8())
+        mark_byte(mut bits[o1..o1 + n], at, 1u8 << ((r * 1 + r / 2) % 8).to_u8())
+        mark_byte(mut bits[o2..o2 + n], at, 1u8 << ((r * 2 + r / 2) % 8).to_u8())
+        mark_byte(mut bits[o3..o3 + n], at, 1u8 << ((r * 3 + r / 2) % 8).to_u8())
+        mark_byte(mut bits[o4..o4 + n], at, 1u8 << ((r * 4 + r / 2) % 8).to_u8())
+        mark_byte(mut bits[o5..o5 + n], at, 1u8 << ((r * 5 + r / 2) % 8).to_u8())
+        mark_byte(mut bits[o6..o6 + n], at, 1u8 << ((r * 6 + r / 2) % 8).to_u8())
+        mark_byte(mut bits[o7..o7 + n], at, 1u8 << ((r * 7 + r / 2) % 8).to_u8())
+        at += p
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+fn clear_any(mut bits: [u8], p: u64, r: u64, up: bool) {
+    let q = p / 16
+    let first = p * p / 2
+    let from = q + 1
+    // The slices of the last turn end up to `p` bytes after it, so one turn is left over.
+    let to = bits.len() / p - 1
+    if to <= from {
+        mark_up_to(mut bits, first, bits.len() * 8, p)
+        return
+    }
+    mark_up_to(mut bits, first, from * p * 8, p)
+    if up {
+        clear_bytes(mut bits, from * p, to * p, q, r)
+    } else {
+        let step = std.num.max(BLOCK / p, 1)
+        let hi = to
+        while hi > from {
+            let lo = if hi > from + step { hi - step } else { from }
+            clear_bytes(mut bits, lo * p, hi * p, q, r)
+            hi = lo
+        }
+    }
+    mark_up_to(mut bits, to * p * 8 + p / 2, bits.len() * 8, p)
+}
+
+/// The specialised routines cover every odd factor up to 127, whether it is prime or not: which
+/// factors are used is only decided by the sieve, at run time.
+@inline(never)
+fn clear_factor(mut bits: [u8], p: u64, up: bool) {
+    match p {
+        3 => clear_fixed(mut bits, 3, 4, up),
+        5 => clear_fixed(mut bits, 5, 4, up),
+        7 => clear_fixed(mut bits, 7, 4, up),
+        9 => clear_fixed(mut bits, 9, 1, up),
+        11 => clear_fixed(mut bits, 11, 1, up),
+        13 => clear_fixed(mut bits, 13, 1, up),
+        15 => clear_fixed(mut bits, 15, 1, up),
+        17 => clear_fixed(mut bits, 17, 1, up),
+        19 => clear_fixed(mut bits, 19, 1, up),
+        21 => clear_fixed(mut bits, 21, 1, up),
+        23 => clear_fixed(mut bits, 23, 1, up),
+        25 => clear_fixed(mut bits, 25, 1, up),
+        27 => clear_fixed(mut bits, 27, 1, up),
+        29 => clear_fixed(mut bits, 29, 1, up),
+        31 => clear_fixed(mut bits, 31, 1, up),
+        33 => clear_fixed(mut bits, 33, 1, up),
+        35 => clear_fixed(mut bits, 35, 1, up),
+        37 => clear_fixed(mut bits, 37, 1, up),
+        39 => clear_fixed(mut bits, 39, 1, up),
+        41 => clear_fixed(mut bits, 41, 1, up),
+        43 => clear_fixed(mut bits, 43, 1, up),
+        45 => clear_fixed(mut bits, 45, 1, up),
+        47 => clear_fixed(mut bits, 47, 1, up),
+        49 => clear_fixed(mut bits, 49, 1, up),
+        51 => clear_fixed(mut bits, 51, 1, up),
+        53 => clear_fixed(mut bits, 53, 1, up),
+        55 => clear_fixed(mut bits, 55, 1, up),
+        57 => clear_fixed(mut bits, 57, 1, up),
+        59 => clear_fixed(mut bits, 59, 1, up),
+        61 => clear_fixed(mut bits, 61, 1, up),
+        63 => clear_fixed(mut bits, 63, 1, up),
+        65 => clear_fixed(mut bits, 65, 1, up),
+        67 => clear_fixed(mut bits, 67, 1, up),
+        69 => clear_fixed(mut bits, 69, 1, up),
+        71 => clear_fixed(mut bits, 71, 1, up),
+        73 => clear_fixed(mut bits, 73, 1, up),
+        75 => clear_fixed(mut bits, 75, 1, up),
+        77 => clear_fixed(mut bits, 77, 1, up),
+        79 => clear_fixed(mut bits, 79, 1, up),
+        81 => clear_fixed(mut bits, 81, 1, up),
+        83 => clear_fixed(mut bits, 83, 1, up),
+        85 => clear_fixed(mut bits, 85, 1, up),
+        87 => clear_fixed(mut bits, 87, 1, up),
+        89 => clear_fixed(mut bits, 89, 1, up),
+        91 => clear_fixed(mut bits, 91, 1, up),
+        93 => clear_fixed(mut bits, 93, 1, up),
+        95 => clear_fixed(mut bits, 95, 1, up),
+        97 => clear_fixed(mut bits, 97, 1, up),
+        99 => clear_fixed(mut bits, 99, 1, up),
+        101 => clear_fixed(mut bits, 101, 1, up),
+        103 => clear_fixed(mut bits, 103, 1, up),
+        105 => clear_fixed(mut bits, 105, 1, up),
+        107 => clear_fixed(mut bits, 107, 1, up),
+        109 => clear_fixed(mut bits, 109, 1, up),
+        111 => clear_fixed(mut bits, 111, 1, up),
+        113 => clear_fixed(mut bits, 113, 1, up),
+        115 => clear_fixed(mut bits, 115, 1, up),
+        117 => clear_fixed(mut bits, 117, 1, up),
+        119 => clear_fixed(mut bits, 119, 1, up),
+        121 => clear_fixed(mut bits, 121, 1, up),
+        123 => clear_fixed(mut bits, 123, 1, up),
+        125 => clear_fixed(mut bits, 125, 1, up),
+        127 => clear_fixed(mut bits, 127, 1, up),
+        _ => match p % 16 {
+            1 => clear_any(mut bits, p, 1, up),
+            3 => clear_any(mut bits, p, 3, up),
+            5 => clear_any(mut bits, p, 5, up),
+            7 => clear_any(mut bits, p, 7, up),
+            9 => clear_any(mut bits, p, 9, up),
+            11 => clear_any(mut bits, p, 11, up),
+            13 => clear_any(mut bits, p, 13, up),
+            _ => clear_any(mut bits, p, 15, up),
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn PrimeSieve.run(mut s: PrimeSieve, order: Order) {
+    let root = s.sieve_size.isqrt()
+    let turning = match order {
+        .Ascending => false,
+        .Turning => true,
+    }
+    // Filling the buffer with zeros leaves its end in the cache, so the first factor starts there.
+    let up = !turning
+    let factor: u64 = 3
+    while factor <= root {
+        if (s.bits[factor / 16] >> (factor / 2 % 8).to_u8()) & 1 == 0 {
+            clear_factor(mut s.bits, factor, up)
+            if turning { up = !up }
+        }
+        factor += 2
+    }
+}
+
+pub fn PrimeSieve.is_prime(s: PrimeSieve, n: u64) -> bool {
+    if n < 3 { return n == 2 }
+    n % 2 == 1 && (s.bits[n / 16] >> (n / 2 % 8).to_u8()) & 1 == 0
+}
+
+pub fn PrimeSieve.count_primes(s: PrimeSieve) -> u64 {
+    let count: u64 = 0
+    for n in 2..s.sieve_size + 1 {
+        if s.is_prime(n) { count += 1 }
+    }
+    count
+}
+
+pub fn validate_known_limits(order: Order) -> bool {
+    let limits: [u64; 7] = [10, 100, 1000, 10000, 100000, 1000000, 10000000]
+    let counts: [u64; 7] = [4, 25, 168, 1229, 9592, 78498, 664579]
+    for i in 0..7 {
+        let sieve = PrimeSieve.new(limits[i])
+        sieve.run(order)
+        if sieve.count_primes() != counts[i] { return false }
+    }
+    true
+}

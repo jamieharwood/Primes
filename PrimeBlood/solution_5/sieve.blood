@@ -1,0 +1,383 @@
+namespace primeblood
+
+/// The eight residues modulo 30 that 2, 3 and 5 do not divide. One flag byte covers 30 numbers:
+/// bit `t` of byte `q` stands for `30 * q + RESIDUES[t]`, and a set bit means "not prime".
+const RESIDUES: [u64; 8] = [1, 7, 11, 13, 17, 19, 23, 29]
+
+/// The primes known in advance are the smallest ones, in order, all below 100: 2, 3 and 5 make up
+/// the wheel, and these are presieved.
+const PRESIEVED: [u64; 22] = [7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97]
+
+/// How the presieved primes share the presieve patterns (0 is "none"). The pattern of a group
+/// repeats after as many bytes as the product of its primes.
+const GROUPS: [[u64; 3]; 11] = [
+    [7, 11, 13], [17, 97, 0], [19, 89, 0], [23, 83, 0], [29, 79, 0], [31, 73, 0],
+    [37, 71, 0], [41, 67, 0], [43, 61, 0], [47, 59, 0], [53, 0, 0],
+]
+const PERIODS: [u64; 11] = make_periods()
+const STARTS: [u64; 11] = make_starts()
+
+/// Patterns are applied `BLOCK` bytes at a time. Each pattern is followed by `BLOCK` more bytes of
+/// itself, so that a block can be read from any offset below its period.
+const BLOCK: u64 = 512
+
+/// The index masks below are powers of two minus one. They never change an index: they prove to
+/// the compiler that it is in range, which removes the bounds checks from the inner loops.
+const TABLE_MASK: u64 = 32767
+@align(64) struct PresieveTable { bytes: [u8; 33280] }
+const TABLE: PresieveTable = make_table()
+
+/// `Method.Batched` clears factors up to this size eight at a time, with patterns.
+const DENSE_MAX: u64 = 180
+const SLOT: u64 = 896
+const PATTERN_MASK: u64 = 8191
+@align(64) struct Patterns { bytes: [u8; 8704] }
+
+/// For a multiple `(30 * q + RESIDUES[t]) * RESIDUES[j]`, its flag is in byte
+/// `q * RESIDUES[j] + CARRY[8 * t + j]` and has the bit `MASK[8 * t + j]`.
+const CARRY: [u64; 64] = make_carry()
+const MASK: [u8; 64] = make_mask()
+
+fn bit_of(n: u64) -> u8 {
+    match n % 30 {
+        1 => 1,
+        7 => 2,
+        11 => 4,
+        13 => 8,
+        17 => 16,
+        19 => 32,
+        23 => 64,
+        29 => 128,
+        _ => 0,
+    }
+}
+
+fn make_carry() -> [u64; 64] {
+    let out: [u64; 64] = [0u64; 64]
+    for i in 0..64 { out[i] = RESIDUES[i / 8] * RESIDUES[i % 8] / 30 }
+    out
+}
+
+fn make_mask() -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64 { out[i] = bit_of(RESIDUES[i / 8] * RESIDUES[i % 8]) }
+    out
+}
+
+fn make_periods() -> [u64; 11] {
+    let out: [u64; 11] = [1u64; 11]
+    for i in 0..11 {
+        for p in GROUPS[i] {
+            if p != 0 { out[i] *= p }
+        }
+    }
+    out
+}
+
+fn make_starts() -> [u64; 11] {
+    let out: [u64; 11] = [0u64; 11]
+    for i in 1..11 { out[i] = out[i - 1] + PERIODS[i - 1] + BLOCK }
+    out
+}
+
+/// Composes the presieve patterns from the primes they cover, one multiple at a time.
+fn make_table() -> PresieveTable {
+    let t = PresieveTable { bytes: [0u8; 33280] }
+    for i in 0..11 {
+        for p in GROUPS[i] {
+            if p != 0 {
+                for r in RESIDUES {
+                    let at = p * r / 30
+                    while at < PERIODS[i] + BLOCK {
+                        t.bytes[STARTS[i] + at] |= bit_of(p * r)
+                        at += p
+                    }
+                }
+            }
+        }
+    }
+    t
+}
+
+pub struct PrimeSieve {
+    pub sieve_size: u64,
+    pub flags: Vec<u8>,
+}
+
+/// One byte per 30 numbers, rounded up to whole blocks.
+pub fn PrimeSieve.new(sieve_size: u64) -> PrimeSieve {
+    PrimeSieve {
+        sieve_size,
+        flags: Vec.filled<u8>((sieve_size / 30 + BLOCK) / BLOCK * BLOCK, 0),
+    }
+}
+
+@inline(always)
+fn load(bytes: [u8], at: u64) -> simd<u8, 64> { std.simd.u8x64.load_slice(bytes, at) }
+
+/// Moves `at` forward by `step`, staying inside the repetition of the pattern that ends at `end`.
+@overflow(wrap)
+@inline(always)
+fn advance(at: u64, step: u64, end: u64, period: u64) -> u64 {
+    let next = at + step
+    if next >= end { next - period } else { next }
+}
+
+@overflow(wrap)
+@inline(always)
+fn advance_known(at: u64, group: u64) -> u64 {
+    let period = PERIODS[group]
+    advance(at, BLOCK % period, STARTS[group] + period, period) & TABLE_MASK
+}
+
+/// Writes the combined pattern of all presieved primes over the whole sieve.
+@overflow(wrap)
+@inline(never)
+fn presieve(mut flags: [u8]) {
+    let o0 = STARTS[0]
+    let o1 = STARTS[1]
+    let o2 = STARTS[2]
+    let o3 = STARTS[3]
+    let o4 = STARTS[4]
+    let o5 = STARTS[5]
+    let o6 = STARTS[6]
+    let o7 = STARTS[7]
+    let o8 = STARTS[8]
+    let o9 = STARTS[9]
+    let o10 = STARTS[10]
+    let i: u64 = 0
+    while i < flags.len() {
+        for v in 0..8 {
+            let d = v * 64
+            let x = load(TABLE.bytes, o0 + d) | load(TABLE.bytes, o1 + d) | load(TABLE.bytes, o2 + d)
+            x = x | load(TABLE.bytes, o3 + d) | load(TABLE.bytes, o4 + d) | load(TABLE.bytes, o5 + d)
+            x = x | load(TABLE.bytes, o6 + d) | load(TABLE.bytes, o7 + d) | load(TABLE.bytes, o8 + d)
+            x = x | load(TABLE.bytes, o9 + d) | load(TABLE.bytes, o10 + d)
+            std.simd.u8x64.store_slice(x, mut flags[i..i + BLOCK], d)
+        }
+        o0 = advance_known(o0, 0)
+        o1 = advance_known(o1, 1)
+        o2 = advance_known(o2, 2)
+        o3 = advance_known(o3, 3)
+        o4 = advance_known(o4, 4)
+        o5 = advance_known(o5, 5)
+        o6 = advance_known(o6, 6)
+        o7 = advance_known(o7, 7)
+        o8 = advance_known(o8, 8)
+        o9 = advance_known(o9, 9)
+        o10 = advance_known(o10, 10)
+        i += BLOCK
+    }
+}
+
+/// A factor that the sieve has produced: `30 * q + RESIDUES[t]`.
+@derive(Copy)
+struct Factor { q: u64, t: u64 }
+
+@overflow(wrap)
+@inline(always)
+fn value(f: Factor) -> u64 { (f.q * 30 + RESIDUES[f.t & 7]) | 1 }
+
+/// Marks the multiples of `f` in its pattern, turn of the wheel by turn of the wheel.
+@overflow(wrap)
+@inline(always)
+fn build_pattern(mut pat: [u8; 8704], slot: u64, f: Factor) {
+    let p = value(f)
+    let at = slot * SLOT
+    while at < slot * SLOT + p + BLOCK {
+        for j in 0..8 {
+            let c = (f.t & 7) * 8 + j
+            pat[(at + f.q * RESIDUES[j] + CARRY[c]) & PATTERN_MASK] |= MASK[c]
+        }
+        at += p
+    }
+}
+
+/// Clears the multiples of eight factors, given in ascending order.
+@overflow(wrap)
+@inline(never)
+fn clear_dense(mut flags: [u8], fs: [Factor; 8]) {
+    let pat = Patterns { bytes: [0u8; 8704] }
+    let ps: [u64; 8] = [0u64; 8]
+    let at: [u64; 8] = [0u64; 8]
+    let step: [u64; 8] = [0u64; 8]
+    let end: [u64; 8] = [0u64; 8]
+    let square = value(fs[0]) * value(fs[0])
+    let i = square / 30 / BLOCK * BLOCK
+    for k in 0..8 {
+        let p = value(fs[k])
+        ps[k] = p
+        build_pattern(mut pat.bytes, k, fs[k])
+        at[k] = k * SLOT + i % p
+        step[k] = BLOCK % p
+        end[k] = k * SLOT + p
+    }
+    let o0 = at[0] & PATTERN_MASK
+    let o1 = at[1] & PATTERN_MASK
+    let o2 = at[2] & PATTERN_MASK
+    let o3 = at[3] & PATTERN_MASK
+    let o4 = at[4] & PATTERN_MASK
+    let o5 = at[5] & PATTERN_MASK
+    let o6 = at[6] & PATTERN_MASK
+    let o7 = at[7] & PATTERN_MASK
+    while i < flags.len() {
+        for v in 0..8 {
+            let d = v * 64
+            let x = load(flags[i..i + BLOCK], d) | load(pat.bytes, o0 + d) | load(pat.bytes, o1 + d)
+            x = x | load(pat.bytes, o2 + d) | load(pat.bytes, o3 + d) | load(pat.bytes, o4 + d)
+            x = x | load(pat.bytes, o5 + d) | load(pat.bytes, o6 + d) | load(pat.bytes, o7 + d)
+            std.simd.u8x64.store_slice(x, mut flags[i..i + BLOCK], d)
+        }
+        o0 = advance(o0, step[0], end[0], ps[0]) & PATTERN_MASK
+        o1 = advance(o1, step[1], end[1], ps[1]) & PATTERN_MASK
+        o2 = advance(o2, step[2], end[2], ps[2]) & PATTERN_MASK
+        o3 = advance(o3, step[3], end[3], ps[3]) & PATTERN_MASK
+        o4 = advance(o4, step[4], end[4], ps[4]) & PATTERN_MASK
+        o5 = advance(o5, step[5], end[5], ps[5]) & PATTERN_MASK
+        o6 = advance(o6, step[6], end[6], ps[6]) & PATTERN_MASK
+        o7 = advance(o7, step[7], end[7], ps[7]) & PATTERN_MASK
+        i += BLOCK
+    }
+    // The first block also holds the factors themselves, and the patterns cover those too.
+    if square / 30 < BLOCK {
+        for f in fs { flags[f.q] &= ~bit_of(value(f)) }
+    }
+}
+
+@inline(always)
+fn mark(mut flags: [u8], at: u64, bit: u8) { flags[at] |= bit }
+
+/// Clears the multiples of `30 * q + RESIDUES[t]` from its square on, one bit at a time. `t` is a
+/// constant at every call, so every bit is a constant in the generated code.
+///
+/// Each of the eight streams gets its own slice of `m` bytes. That makes `at < m` the bounds check
+/// of all eight, so the loop has no other check.
+@overflow(wrap)
+@inline(always)
+fn clear_class(mut flags: [u8], q: u64, t: u64) {
+    let p = q * 30 + RESIDUES[t]
+    let n = flags.len()
+    let o0 = q
+    let o1 = q * 7 + RESIDUES[t] * 7 / 30
+    let o2 = q * 11 + RESIDUES[t] * 11 / 30
+    let o3 = q * 13 + RESIDUES[t] * 13 / 30
+    let o4 = q * 17 + RESIDUES[t] * 17 / 30
+    let o5 = q * 19 + RESIDUES[t] * 19 / 30
+    let o6 = q * 23 + RESIDUES[t] * 23 / 30
+    let o7 = q * 29 + RESIDUES[t] * 29 / 30
+    if o7 > n { return }
+    let m = n - o7
+    let at = p * q
+    while at < m {
+        mark(mut flags[o0..o0 + m], at, bit_of(RESIDUES[t]))
+        mark(mut flags[o1..o1 + m], at, bit_of(RESIDUES[t] * 7))
+        mark(mut flags[o2..o2 + m], at, bit_of(RESIDUES[t] * 11))
+        mark(mut flags[o3..o3 + m], at, bit_of(RESIDUES[t] * 13))
+        mark(mut flags[o4..o4 + m], at, bit_of(RESIDUES[t] * 17))
+        mark(mut flags[o5..o5 + m], at, bit_of(RESIDUES[t] * 19))
+        mark(mut flags[o6..o6 + m], at, bit_of(RESIDUES[t] * 23))
+        mark(mut flags[o7..o7 + m], at, bit_of(RESIDUES[t] * 29))
+        at += p
+    }
+    if at + o0 < n { flags[at + o0] |= bit_of(RESIDUES[t]) }
+    if at + o1 < n { flags[at + o1] |= bit_of(RESIDUES[t] * 7) }
+    if at + o2 < n { flags[at + o2] |= bit_of(RESIDUES[t] * 11) }
+    if at + o3 < n { flags[at + o3] |= bit_of(RESIDUES[t] * 13) }
+    if at + o4 < n { flags[at + o4] |= bit_of(RESIDUES[t] * 17) }
+    if at + o5 < n { flags[at + o5] |= bit_of(RESIDUES[t] * 19) }
+    if at + o6 < n { flags[at + o6] |= bit_of(RESIDUES[t] * 23) }
+}
+
+@inline(never)
+fn clear_sparse(mut flags: [u8], f: Factor) {
+    match f.t {
+        0 => clear_class(mut flags, f.q, 0),
+        1 => clear_class(mut flags, f.q, 1),
+        2 => clear_class(mut flags, f.q, 2),
+        3 => clear_class(mut flags, f.q, 3),
+        4 => clear_class(mut flags, f.q, 4),
+        5 => clear_class(mut flags, f.q, 5),
+        6 => clear_class(mut flags, f.q, 6),
+        _ => clear_class(mut flags, f.q, 7),
+    }
+}
+
+/// How the factors that the sieve finds are cleared. The presieve is the same for both.
+@derive(Copy)
+pub enum Method {
+    /// Each factor is cleared over the whole sieve before the next one is looked up.
+    OneByOne,
+    /// Factors up to `DENSE_MAX` are collected and cleared eight at a time. Several are then found
+    /// before the first of them is cleared, so this is not a wheel algorithm by the rules.
+    Batched,
+}
+
+/// After the presieve, every flag below 101 * 101 is final. Each batch is cleared before a factor
+/// above `DENSE_MAX` is used, so every factor is read from a flag that is already final.
+@overflow(wrap)
+pub fn PrimeSieve.run(mut s: PrimeSieve, method: Method) {
+    let root = s.sieve_size.isqrt()
+    let used = s.sieve_size / 30 + 1
+    let dense_max = match method {
+        .OneByOne => 0,
+        .Batched => DENSE_MAX,
+    }
+    presieve(mut s.flags)
+    for p in PRESIEVED { s.flags[p / 30] &= ~bit_of(p) }
+    s.flags[0] |= bit_of(1)
+
+    let batch: [Factor; 8] = [Factor { q: 0, t: 0 }; 8]
+    let held: u64 = 0
+    let q: u64 = 3
+    // The bits of byte `q` that have not been looked at yet.
+    let ahead: u8 = 0xff
+    while q * 30 <= root {
+        let left = ~s.flags[q] & ahead
+        if left == 0 {
+            q += 1
+            ahead = 0xff
+            continue
+        }
+        let f = Factor { q, t: left.trailing_zeros().to_u64() & 7 }
+        ahead = ~(left ^ (left - 1))
+        let p = value(f)
+        if p <= 97 { continue }
+        if p > root { break }
+        if p > dense_max {
+            clear_sparse(mut s.flags[0..used], f)
+            continue
+        }
+        batch[held] = f
+        held += 1
+        if held == 8 {
+            clear_dense(mut s.flags, batch)
+            held = 0
+        }
+    }
+    for k in 0..held { clear_sparse(mut s.flags[0..used], batch[k]) }
+}
+
+pub fn PrimeSieve.is_prime(s: PrimeSieve, n: u64) -> bool {
+    if n == 2 || n == 3 || n == 5 { return true }
+    let bit = bit_of(n)
+    bit != 0 && (s.flags[n / 30] & bit) == 0
+}
+
+pub fn PrimeSieve.count_primes(s: PrimeSieve) -> u64 {
+    let count: u64 = 0
+    for n in 2..s.sieve_size + 1 {
+        if s.is_prime(n) { count += 1 }
+    }
+    count
+}
+
+pub fn validate_known_limits(method: Method) -> bool {
+    let limits: [u64; 7] = [10, 100, 1000, 10000, 100000, 1000000, 10000000]
+    let counts: [u64; 7] = [4, 25, 168, 1229, 9592, 78498, 664579]
+    for i in 0..7 {
+        let sieve = PrimeSieve.new(limits[i])
+        sieve.run(method)
+        if sieve.count_primes() != counts[i] { return false }
+    }
+    true
+}
